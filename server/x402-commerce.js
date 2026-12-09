@@ -1,5 +1,5 @@
-import { paymentMiddlewareFromConfig } from "@x402/express";
-import { HTTPFacilitatorClient } from "@x402/core/server";
+import { paymentMiddlewareFromHTTPServer } from "@x402/express";
+import { HTTPFacilitatorClient, x402HTTPResourceServer, x402ResourceServer } from "@x402/core/server";
 import { ExactEvmScheme } from "@x402/evm/exact/server";
 import { createPaywall } from "@x402/paywall";
 import { evmPaywall } from "@x402/paywall/evm";
@@ -137,20 +137,40 @@ function createRoutesConfig() {
   );
 }
 
+function paymentsUnavailable(_req, res) {
+  res.setHeader("Cache-Control", "no-store");
+  res.status(503).json({
+    error: "x402 payments are not available",
+    catalog: getX402Catalog(),
+  });
+}
+
 function createX402Middleware() {
   const facilitator = new HTTPFacilitatorClient({ url: X402_FACILITATOR_URL });
+  const resourceServer = new x402ResourceServer(facilitator)
+    .register(X402_NETWORK, new ExactEvmScheme());
+  const httpServer = new x402HTTPResourceServer(resourceServer, createRoutesConfig());
   const paywall = createPaywall()
     .withNetwork(evmPaywall)
     .withConfig({ appName: "CEXScan", testnet: false })
     .build();
-  return paymentMiddlewareFromConfig(
-    createRoutesConfig(),
-    facilitator,
-    [{ network: X402_NETWORK, server: new ExactEvmScheme() }],
+  const middleware = paymentMiddlewareFromHTTPServer(
+    httpServer,
     { appName: "CEXScan", testnet: false },
     paywall,
-    true,
+    false,
   );
+  let initialization;
+  return async (req, res, next) => {
+    // Initialize on paid requests only, and retry after a failed attempt.
+    initialization ??= httpServer.initialize().catch((err) => {
+      initialization = undefined;
+      console.warn(`[x402] facilitator initialization failed: ${err.message}`);
+      return false;
+    });
+    if ((await initialization) === false) return paymentsUnavailable(req, res);
+    return middleware(req, res, next);
+  };
 }
 
 function routeInputs(snapshot) {
@@ -231,6 +251,9 @@ export function installX402Routes(app) {
 
   for (const item of DATA_PRODUCTS) {
     app.get(item.path, (req, res, next) => {
+      // Express also matches HEAD, case variants and trailing slashes.
+      if (req.path !== item.path) return res.sendStatus(404);
+      if (req.method !== "GET") return res.set("Allow", "GET").sendStatus(405);
       try {
         if (item.filters) parseProductQuery(req.query);
         else if (Object.keys(req.query).length) throw new Error("This dataset does not accept filters");
@@ -241,22 +264,16 @@ export function installX402Routes(app) {
     });
   }
 
+  let payment;
   try {
-    app.use(createX402Middleware());
+    payment = createX402Middleware();
   } catch (err) {
     console.warn(`[x402] middleware disabled: ${err.message}`);
-    app.use("/api/x402/data", (_req, res) => {
-      res.status(503).json({
-        error: "x402 payments are not available",
-        reason: err.message,
-        catalog: getX402Catalog(),
-      });
-    });
-    return;
+    payment = paymentsUnavailable;
   }
 
   for (const item of DATA_PRODUCTS) {
-    app.get(item.path, sendProtectedData(item));
+    app.get(item.path, payment, sendProtectedData(item));
   }
 }
 
